@@ -28,6 +28,10 @@ function(add_meshbench_test name)
     ${CMAKE_SOURCE_DIR}/src/MeshDocument.cpp
     ${CMAKE_SOURCE_DIR}/src/Shrinkwrap.cpp
   )
+  if(name STREQUAL "tst_geoms")
+    target_compile_definitions(${name} PRIVATE
+      MESHBENCH_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+  endif()
   if(name STREQUAL "tst_mcp")
     target_sources(${name} PRIVATE
       ${CMAKE_SOURCE_DIR}/src/McpHttpServer.cpp
@@ -55,5 +59,6 @@ add_meshbench_test(tst_meshops)
 add_meshbench_test(tst_shrinkwrap)
 add_meshbench_test(tst_commands)
 add_meshbench_test(tst_gmshcad)
+add_meshbench_test(tst_geoms)
 add_meshbench_test(tst_mcp)
 add_meshbench_test(tst_sceneexport)

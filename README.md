@@ -7,6 +7,9 @@
 MeshBench is a simple, easy-to-use GUI written in C++ for
 3D surface mesh (i.e. STL) operations.
 
+Sample meshes for trying the operations live in [`geoms/`](geoms/README.md);
+that README suggests experiments for each shape.
+
 Supported **CGAL**-based operations include:
 - Boolean operations
 - Center geometry at center of volume
