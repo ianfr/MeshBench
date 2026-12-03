@@ -4,15 +4,35 @@
 
 namespace meshbench {
 
+const Mesh& StageGeometry::mesh() const {
+  if (!m_mesh) {
+    QStringList repairs;
+    m_mesh.emplace(m_surface->editableMesh(repairs));
+    m_repairs = std::move(repairs);
+  }
+  return *m_mesh;
+}
+
+const MeshStats& StageGeometry::stats() const {
+  if (!m_stats)
+    m_stats = m_surface ? m_surface->measurements() : computeStats(mesh());
+  return *m_stats;
+}
+
 MeshDocument::MeshDocument(QObject* parent) : QObject(parent) {}
 
 void MeshDocument::setSource(Mesh&& mesh, const QString& label,
                              FeatureEdges featureEdges) {
+  setSource(std::make_shared<StageGeometry>(std::move(mesh)), label, std::move(featureEdges));
+}
+
+void MeshDocument::setSource(GeometryPtr geometry, const QString& label, FeatureEdges featureEdges) {
+  if (!geometry) return;
   m_nodes.clear();
   PipelineNode node;
   node.label = label.isEmpty() ? QStringLiteral("Source") : label;
   node.timestamp = QDateTime::currentDateTime();
-  node.mesh = std::move(mesh);
+  node.geometry = std::move(geometry);
   node.featureEdges = std::move(featureEdges);
   m_nodes.append(std::move(node));
   m_active = 0;
@@ -33,7 +53,7 @@ int MeshDocument::appendOperation(const QString& label, const QString& details,
   node.label = label;
   node.details = details;
   node.timestamp = QDateTime::currentDateTime();
-  node.mesh = std::move(mesh);
+  node.geometry = std::make_shared<StageGeometry>(std::move(mesh));
   node.featureEdges = std::move(featureEdges);
   node.parent = m_active; // operation depends on the active stage
   // Probe points carry forward so leak checks stay comparable across stages.
@@ -47,8 +67,13 @@ int MeshDocument::appendOperation(const QString& label, const QString& details,
 
 int MeshDocument::appendSource(const QString& label, Mesh&& mesh,
                                FeatureEdges featureEdges) {
+  return appendSource(label, std::make_shared<StageGeometry>(std::move(mesh)), std::move(featureEdges));
+}
+
+int MeshDocument::appendSource(const QString& label, GeometryPtr geometry, FeatureEdges featureEdges) {
+  if (!geometry) return -1;
   if (m_nodes.isEmpty()) {
-    setSource(std::move(mesh), label, std::move(featureEdges));
+    setSource(std::move(geometry), label, std::move(featureEdges));
     return m_active;
   }
   // Imports extend the tip: jumping the active pointer there first keeps
@@ -57,7 +82,7 @@ int MeshDocument::appendSource(const QString& label, Mesh&& mesh,
   PipelineNode node;
   node.label = label.isEmpty() ? QStringLiteral("Source") : label;
   node.timestamp = QDateTime::currentDateTime();
-  node.mesh = std::move(mesh);
+  node.geometry = std::move(geometry);
   node.featureEdges = std::move(featureEdges);
   m_nodes.append(std::move(node));
   m_active = m_nodes.size() - 1;
@@ -76,7 +101,7 @@ void MeshDocument::setActive(int i) {
 bool MeshDocument::replaceMesh(int i, Mesh&& mesh) {
   if (i < 0 || i >= m_nodes.size())
     return false;
-  m_nodes[i].mesh = std::move(mesh);
+  m_nodes[i].geometry = std::make_shared<StageGeometry>(std::move(mesh));
   m_nodes[i].timestamp = QDateTime::currentDateTime();
   emit historyChanged();
   return true;

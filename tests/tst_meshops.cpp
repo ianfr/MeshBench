@@ -11,6 +11,7 @@
 
 #include <CGAL/Polygon_mesh_processing/measure.h>
 
+#include <QDataStream>
 #include <QDir>
 #include <QFile>
 #include <QTemporaryDir>
@@ -79,6 +80,116 @@ static Mesh makeBumpyCube() {
 class TstMeshOps : public QObject {
   Q_OBJECT
 private slots:
+  void stlCadConnectivity_data() {
+    QTest::addColumn<QByteArray>("extra");
+    QTest::addColumn<int>("expectedFaces");
+    QTest::addColumn<int>("expectedBoundary");
+    QTest::newRow("open") << QByteArray() << 1 << 3;
+    QTest::newRow("winding") << QByteArray("facet vertex 0 0 0 vertex 1 0 0 vertex 0 0 1 endfacet ") << 2 << 4;
+    QTest::newRow("duplicate") << QByteArray("facet vertex 0 0 0 vertex 1 0 0 vertex 0 1 0 endfacet ") << 2 << 0;
+    QTest::newRow("three incident") << QByteArray("facet vertex 1 0 0 vertex 0 0 0 vertex 0 0 1 endfacet "
+                                                 "facet vertex 0 0 0 vertex 1 0 0 vertex 0 -1 0 endfacet ") << 3 << 6;
+    QTest::newRow("intersecting") << QByteArray("facet vertex .25 .25 -1 vertex .25 .25 1 vertex 1 .25 0 endfacet ") << 2 << 6;
+    QTest::newRow("bow tie") << QByteArray("facet vertex 0 0 0 vertex -1 0 0 vertex 0 -1 0 endfacet ") << 2 << 6;
+  }
+
+  void stlCadConnectivity() {
+    QFETCH(QByteArray, extra);
+    QFETCH(int, expectedFaces);
+    QFETCH(int, expectedBoundary);
+    QTemporaryDir dir;
+    QFile f(dir.filePath("CAD.STL"));
+    QVERIFY(f.open(QIODevice::WriteOnly));
+    f.write("solid assembly\nfacet vertex 0 0 0 vertex 1 0 0 vertex 0 1 0 endfacet ");
+    f.write(extra);
+    f.write("endsolid assembly");
+    f.close();
+    StlSurface surface;
+    QString error;
+    QVERIFY2(readStlSurface(f.fileName(), surface, error), qPrintable(error));
+    QCOMPARE(surface.counts.faces, size_t(expectedFaces));
+    QCOMPARE(surface.counts.boundaryEdges, size_t(expectedBoundary));
+    QStringList reports;
+    const Mesh mesh = surface.editableMesh(reports);
+    QVERIFY(mesh.is_valid());
+    QCOMPARE(mesh.number_of_faces(), size_t(expectedFaces));
+    for (auto face : mesh.faces()) {
+      const auto& tri = surface.triangles[face.idx()];
+      int matches = 0;
+      for (auto v : CGAL::vertices_around_face(mesh.halfedge(face), mesh))
+        for (auto id : tri) {
+          const auto& p = surface.points[id];
+          if (mesh.point(v) == makePoint(p[0],p[1],p[2])) ++matches;
+        }
+      QCOMPARE(matches, 3);
+    }
+    if (QByteArray(QTest::currentDataTag()) == "duplicate") {
+      QCOMPARE(mesh.number_of_vertices(), 6u);
+      QVERIFY(!CGAL::is_closed(mesh));
+      QVERIFY(!reports.isEmpty());
+    }
+    if (QByteArray(QTest::currentDataTag()) == "winding") {
+      QCOMPARE(mesh.number_of_vertices(), 4u);
+      QVERIFY(!reports.isEmpty());
+    }
+  }
+
+  void collinearSeamPreservesWatertightness() {
+    // Tetrahedron with three collinear base points A, B, C and apex D.
+    QTemporaryDir dir;
+    QFile f(dir.filePath("seam.stl"));
+    QVERIFY(f.open(QIODevice::WriteOnly));
+    f.write("solid facet vertex 0 0 0 vertex 1 0 0 vertex 2 0 0 endfacet "
+            "facet vertex 1 0 0 vertex 0 0 0 vertex 0 1 0 endfacet "
+            "facet vertex 2 0 0 vertex 1 0 0 vertex 0 1 0 endfacet "
+            "facet vertex 0 0 0 vertex 2 0 0 vertex 0 1 0 endfacet endsolid");
+    f.close();
+    StlSurface surface;
+    QString error;
+    QVERIFY2(readStlSurface(f.fileName(), surface, error), qPrintable(error));
+    QCOMPARE(surface.counts.faces, 4u);
+    QVERIFY(surface.counts.closed);
+    QVERIFY(surface.warnings.join(" ").contains("zero-area seam"));
+    QStringList repairs;
+    QVERIFY(CGAL::is_closed(surface.editableMesh(repairs)));
+  }
+
+  void stlRecoversDamagedRecordsAndPreservesDestination() {
+    QTemporaryDir dir;
+    QFile f(dir.filePath("damaged.stl"));
+    QVERIFY(f.open(QIODevice::WriteOnly));
+    QByteArray header(80, ' ');
+    header.replace(0, 5, "solid");
+    f.write(header);
+    QDataStream stream(&f);
+    stream.setByteOrder(QDataStream::LittleEndian);
+    stream.setFloatingPointPrecision(QDataStream::SinglePrecision);
+    stream << quint32(4);
+    for (float x : {1.f, std::numeric_limits<float>::quiet_NaN(), 0.f})
+      stream << 0.f << 0.f << 0.f << 0.f << 0.f << 0.f << x << 0.f << 0.f
+             << 0.f << 1.f << 0.f << quint16(0);
+    f.write("partial");
+    f.close();
+    StlSurface surface;
+    QString error;
+    QVERIFY2(readStlSurface(f.fileName(), surface, error), qPrintable(error));
+    QCOMPARE(surface.counts.faces, 1u);
+    QCOMPARE(surface.warnings.size(), 2);
+    QCOMPARE(surface.measurements().area, 0.5);
+    QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    f.write("solid\nfacet vertex 1 bad endfacet outer loop vertex 1 1 0 vertex 2 1 0 vertex 1 2 0 endloop endsolid");
+    f.close();
+    QVERIFY2(readStlSurface(f.fileName(), surface, error), qPrintable(error));
+    QCOMPARE(surface.counts.faces, 1u);
+    QVERIFY(!surface.warnings.isEmpty());
+    QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    f.write("solid facet vertex 0 0 0 endfacet endsolid");
+    f.close();
+    QVERIFY(!readStlSurface(f.fileName(), surface, error));
+    QVERIFY(error.contains("no usable"));
+    QCOMPARE(surface.counts.bboxMin[0], 1.);
+  }
+
   void centerMovesCentroidToOrigin() {
     Mesh m = translatedCube(5.0, -3.0, 2.0);
     QString error;

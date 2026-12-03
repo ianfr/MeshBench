@@ -8,7 +8,7 @@ set(CMAKE_AUTOUIC ON)
 
 option(MESHBENCH_BUILD_TESTS "Build unit tests" ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Widgets OpenGLWidgets)
+find_package(Qt6 REQUIRED COMPONENTS Concurrent Widgets OpenGLWidgets)
 find_package(Boost 1.70 REQUIRED)
 # Ubuntu's VTK config imports VTK::mpi whose link interface references
 # MPI::MPI_C, so locate MPI first (no-op where VTK was built without MPI).
@@ -46,6 +46,13 @@ find_library(MESHBENCH_GMSH_LIB NAMES gmsh REQUIRED)
 find_path(MESHBENCH_GMSH_INCLUDE NAMES gmsh.h REQUIRED)
 message(STATUS "MeshBench: Gmsh required and found (${MESHBENCH_GMSH_LIB})")
 
+add_library(meshbench_geometry STATIC src/MeshOps.cpp src/StlImport.cpp)
+target_link_libraries(meshbench_geometry PRIVATE Qt6::Core CGAL::CGAL ${MESHBENCH_GMSH_LIB})
+target_include_directories(meshbench_geometry PRIVATE ${MESHBENCH_GMSH_INCLUDE})
+if(OpenMP_CXX_FOUND)
+  target_link_libraries(meshbench_geometry PRIVATE OpenMP::OpenMP_CXX)
+endif()
+
 set(MESHBENCH_SOURCES
   src/main.cpp
   src/Commands.cpp
@@ -55,16 +62,18 @@ set(MESHBENCH_SOURCES
   src/McpHttpServer.cpp
   src/McpProtocol.cpp
   src/MeshDocument.cpp
-  src/MeshOps.cpp
   src/LeakFix.cpp
   src/SceneExport.cpp
   src/Shrinkwrap.cpp
+  src/StagePolyData.cpp
   src/VtkView.cpp
 )
 
 add_executable(meshbench ${MESHBENCH_SOURCES})
 target_include_directories(meshbench PRIVATE src)
 target_link_libraries(meshbench PRIVATE
+  meshbench_geometry
+  Qt6::Concurrent
   Qt6::Widgets
   Qt6::OpenGLWidgets
   Boost::headers

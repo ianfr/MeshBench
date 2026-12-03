@@ -158,6 +158,10 @@ QJsonObject MainWindow::objectTreeState() const {
 CommandReply MainWindow::executeCommand(const QString& name,
                                         const QJsonObject& arguments) {
   CommandReply reply;
+  if (m_importing) {
+    reply.error = QStringLiteral("Mesh import in progress.");
+    return reply;
+  }
   const QString command = name.trimmed();
   if (command.isEmpty()) {
     reply.error = QStringLiteral("No command name given.");
@@ -188,12 +192,16 @@ CommandReply MainWindow::executeCommand(const QString& name,
     info.insert(QStringLiteral("stage_count"), m_doc.nodeCount());
     if (m_doc.hasMesh()) {
       const auto& node = m_doc.node(m_doc.activeIndex());
-      const MeshStats stats = computeStats(node.mesh);
+      const MeshStats stats = node.geometry->counts();
       info.insert(QStringLiteral("active_label"), node.label);
       info.insert(QStringLiteral("faces"), static_cast<qint64>(stats.faces));
       info.insert(QStringLiteral("vertices"),
                   static_cast<qint64>(stats.vertices));
       info.insert(QStringLiteral("closed"), stats.closed);
+      if (const auto* surface = node.geometry->surface(); surface && !surface->warnings.isEmpty())
+        info.insert(QStringLiteral("import_warnings"), QJsonArray::fromStringList(surface->warnings));
+      if (!node.geometry->repairs().isEmpty())
+        info.insert(QStringLiteral("topology_repairs"), QJsonArray::fromStringList(node.geometry->repairs()));
     }
     return info;
   };
@@ -225,10 +233,14 @@ CommandReply MainWindow::executeCommand(const QString& name,
     if (paths.isEmpty())
       return fail(QStringLiteral("file_import_meshes: paths is empty."));
     QString error;
-    if (!importMeshFiles(paths, error))
+    QStringList warnings;
+    const int previousCount = m_doc.nodeCount();
+    if (!importMeshFiles(paths, error, &warnings))
       return fail(error);
-    return withActive(
-        succeed(QStringLiteral("Imported %1 mesh file(s).").arg(paths.size())));
+    if (!warnings.isEmpty())
+      reply.data.insert(QStringLiteral("import_warnings"), QJsonArray::fromStringList(warnings));
+    return withActive(succeed(QStringLiteral("Imported %1 mesh file(s).")
+                              .arg(m_doc.nodeCount() - previousCount)));
   }
   if (command == QStringLiteral("file_import_feature_edges")) {
     CommandArgs args(arguments, command);
@@ -388,7 +400,7 @@ CommandReply MainWindow::executeCommand(const QString& name,
     if (edge <= 0.0) {
       if (!ensureActiveMesh(reply.error))
         return fail(reply.error);
-      const MeshStats stats = computeStats(m_doc.activeMesh());
+      const MeshStats stats = m_doc.node(m_doc.activeIndex()).geometry->stats();
       const double dx = stats.bboxMax[0] - stats.bboxMin[0];
       const double dy = stats.bboxMax[1] - stats.bboxMin[1];
       const double dz = stats.bboxMax[2] - stats.bboxMin[2];
@@ -430,7 +442,7 @@ CommandReply MainWindow::executeCommand(const QString& name,
     if (edge <= 0.0) {
       if (!ensureActiveMesh(reply.error))
         return fail(reply.error);
-      const MeshStats stats = computeStats(m_doc.activeMesh());
+      const MeshStats stats = m_doc.node(m_doc.activeIndex()).geometry->stats();
       const double dx = stats.bboxMax[0] - stats.bboxMin[0];
       const double dy = stats.bboxMax[1] - stats.bboxMin[1];
       const double dz = stats.bboxMax[2] - stats.bboxMin[2];
@@ -479,7 +491,7 @@ CommandReply MainWindow::executeCommand(const QString& name,
     if (origin.isEmpty()) {
       if (!ensureActiveMesh(reply.error))
         return fail(reply.error);
-      const MeshStats stats = computeStats(m_doc.activeMesh());
+      const MeshStats stats = m_doc.node(m_doc.activeIndex()).geometry->stats();
       origin = {(stats.bboxMin[0] + stats.bboxMax[0]) / 2,
                 (stats.bboxMin[1] + stats.bboxMax[1]) / 2,
                 (stats.bboxMin[2] + stats.bboxMax[2]) / 2};
@@ -531,7 +543,7 @@ CommandReply MainWindow::executeCommand(const QString& name,
     if (!args.ok())
       return fail(args.error());
     QString error;
-    if (!probeMeshAndAppend(m_doc.hasMesh() ? m_doc.activeMesh() : Mesh(),
+    if (!ensureActiveMesh(error) || !probeMeshAndAppend(m_doc.activeMesh(),
                             QStringLiteral("LeakProbe"), grid, error))
       return fail(error);
     const auto& leak = m_doc.node(m_doc.activeIndex()).leaks;

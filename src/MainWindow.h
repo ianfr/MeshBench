@@ -112,11 +112,16 @@ private:
   QVector<ProbePoint> probesFromTable() const;
   void probesToTable(const QVector<ProbePoint>& probes);
   bool requireMesh() const;
-  bool ensureActiveMesh(QString& error) const;
+  bool ensureActiveMesh(QString& error);
+  bool prepareStage(int index, QString& error);
+  bool selectionMesh(Mesh& out);
 
   // --- Scriptable menu actions (GUI slots and MCP commands share these) ---
   bool loadMeshFile(const QString& path, QString& error);
-  bool importMeshFiles(const QStringList& paths, QString& error);
+  bool importMeshFiles(const QStringList& paths, QString& error, QStringList* warnings = nullptr);
+  bool readSources(const QStringList& paths, bool replace, QString& error, QStringList* warnings = nullptr);
+  QSet<const StageGeometry*> m_measuring;
+  bool m_importing = false;
   bool importFeatureEdgesFile(const QString& path, QString& error);
   bool saveActiveMeshTo(const QString& path, QString& error);
   bool saveActiveFeatureEdgesTo(const QString& path, QString& error);

@@ -11,6 +11,7 @@ function(add_meshbench_test name)
   add_executable(${name} ${name}.cpp)
   target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src)
   target_link_libraries(${name} PRIVATE
+    meshbench_geometry
     meshbench_test_utils
     Qt6::Test
     CGAL::CGAL
@@ -20,13 +21,11 @@ function(add_meshbench_test name)
   if(OpenMP_CXX_FOUND)
     target_link_libraries(${name} PRIVATE OpenMP::OpenMP_CXX)
   endif()
-  # LeakFix.cpp / MeshOps.cpp are compiled into each test binary.
   target_sources(${name} PRIVATE
     ${CMAKE_SOURCE_DIR}/src/Commands.cpp
     ${CMAKE_SOURCE_DIR}/src/GmshCadSession.cpp
     ${CMAKE_SOURCE_DIR}/src/LeakFix.cpp
     ${CMAKE_SOURCE_DIR}/src/MeshDocument.cpp
-    ${CMAKE_SOURCE_DIR}/src/MeshOps.cpp
     ${CMAKE_SOURCE_DIR}/src/Shrinkwrap.cpp
   )
   if(name STREQUAL "tst_mcp")
@@ -37,12 +36,16 @@ function(add_meshbench_test name)
     target_link_libraries(${name} PRIVATE Boost::headers)
   endif()
   if(name STREQUAL "tst_sceneexport")
-    target_sources(${name} PRIVATE ${CMAKE_SOURCE_DIR}/src/SceneExport.cpp)
-    target_link_libraries(${name} PRIVATE ${VTK_LIBRARIES})
+    target_sources(${name} PRIVATE
+      ${CMAKE_SOURCE_DIR}/src/SceneExport.cpp
+      ${CMAKE_SOURCE_DIR}/src/StagePolyData.cpp
+      ${CMAKE_SOURCE_DIR}/src/VtkView.cpp
+    )
+    target_link_libraries(${name} PRIVATE Qt6::OpenGLWidgets ${VTK_LIBRARIES})
     vtk_module_autoinit(TARGETS ${name} MODULES ${VTK_LIBRARIES})
   endif()
   add_test(NAME ${name} COMMAND ${name})
-  # GUI-free: run offscreen so tests pass on headless machines.
+  # The live widget test can also be run under Xvfb (see AGENTS.md).
   set_tests_properties(${name} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endfunction()
 

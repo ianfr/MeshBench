@@ -139,11 +139,13 @@ QJsonObject documentTreeStateJson(const MeshDocument& doc,
   QJsonArray stages;
   for (int i = 0; i < doc.nodeCount(); ++i) {
     const PipelineNode& node = doc.node(i);
-    const MeshStats stats = computeStats(node.mesh);
+    const MeshStats stats = node.geometry->stats();
     QJsonObject stage;
     stage.insert(QStringLiteral("index"), i);
     stage.insert(QStringLiteral("label"), node.label);
     stage.insert(QStringLiteral("details"), node.details);
+    if (!node.geometry->repairs().isEmpty())
+      stage.insert(QStringLiteral("topology_repairs"), QJsonArray::fromStringList(node.geometry->repairs()));
     stage.insert(QStringLiteral("timestamp"),
                  node.timestamp.isValid() ? node.timestamp.toString(Qt::ISODate)
                                           : QString());
@@ -194,9 +196,9 @@ QJsonObject documentTreeStateJson(const MeshDocument& doc,
                 QJsonArray::fromStringList(node.leaks.warnings));
     stage.insert(QStringLiteral("leak"), leak);
     stage.insert(QStringLiteral("probes"), probesJson(node.probes));
-    stage.insert(QStringLiteral("face_count"), static_cast<qint64>(node.mesh.num_faces()));
+    stage.insert(QStringLiteral("face_count"), static_cast<qint64>(stats.faces));
     stage.insert(QStringLiteral("vertex_count"),
-                 static_cast<qint64>(node.mesh.num_vertices()));
+                 static_cast<qint64>(stats.vertices));
 
     stages.append(stage);
   }

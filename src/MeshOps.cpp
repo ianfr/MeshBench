@@ -1,4 +1,5 @@
 #include "MeshOps.h"
+#include "StlImport.h"
 
 #include <CGAL/boost/graph/border.h>
 #include <CGAL/boost/graph/iterator.h>
@@ -49,7 +50,11 @@ bool loadMesh(const QString& path, Mesh& mesh, QString& error) {
   bool ok = false;
   try {
     if (suffix == QStringLiteral("stl")) {
-      ok = CGAL::IO::read_STL(path.toStdString(), tmp);
+      StlSurface surface;
+      if (!readStlSurface(path, surface, error)) return false;
+      QStringList repairs;
+      tmp = surface.editableMesh(repairs);
+      ok = true;
     } else {
       ok = CGAL::IO::read_polygon_mesh(path.toStdString(), tmp);
     }

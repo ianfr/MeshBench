@@ -1,4 +1,5 @@
 #include "VtkView.h"
+#include "StagePolyData.h"
 #include "LeakFix.h"
 #include "SceneExport.h"
 
@@ -149,51 +150,11 @@ void VtkView::showEvent(QShowEvent* e) {
   ensureAxesWidget();
 }
 
-vtkSmartPointer<vtkActor> VtkView::meshActor(const Mesh& mesh, double r,
-                                             double g, double b,
-                                             double opacity,
-                                             std::vector<std::size_t>& cellFaces) {
-  cellFaces.clear();
-  auto points = vtkSmartPointer<vtkPoints>::New();
-  points->SetDataTypeToDouble();
-  // NB: Surface_mesh indices are only dense when nothing was removed, so
-  // map them explicitly instead of assuming density.
-  std::unordered_map<std::size_t, vtkIdType> idOf;
-  for (auto v : mesh.vertices()) {
-    const Point3& p = mesh.point(v);
-    idOf[v.idx()] = points->InsertNextPoint(toDouble(p.x()), toDouble(p.y()),
-                                            toDouble(p.z()));
-  }
-  auto tris = vtkSmartPointer<vtkCellArray>::New();
-  for (auto f : mesh.faces()) {
-    // Fan-triangulate so polygonal faces display (and pick) correctly.
-    std::vector<Mesh::Vertex_index> ring;
-    auto h = mesh.halfedge(f);
-    const auto start = h;
-    do {
-      ring.push_back(mesh.target(h));
-      h = mesh.next(h);
-    } while (h != start);
-    for (std::size_t i = 1; i + 1 < ring.size(); ++i) {
-      auto tri = vtkSmartPointer<vtkTriangle>::New();
-      tri->GetPointIds()->SetId(0, idOf[ring[0].idx()]);
-      tri->GetPointIds()->SetId(1, idOf[ring[i].idx()]);
-      tri->GetPointIds()->SetId(2, idOf[ring[i + 1].idx()]);
-      tris->InsertNextCell(tri);
-      cellFaces.push_back(f.idx());
-    }
-  }
-  auto poly = vtkSmartPointer<vtkPolyData>::New();
-  poly->SetPoints(points);
-  poly->SetPolys(tris);
+static vtkSmartPointer<vtkActor> polyActor(vtkPolyData* poly) {
   auto mapper = vtkSmartPointer<vtkPolyDataMapper>::New();
   mapper->SetInputData(poly);
   auto actor = vtkSmartPointer<vtkActor>::New();
   actor->SetMapper(mapper);
-  actor->GetProperty()->SetColor(r, g, b);
-  actor->GetProperty()->SetOpacity(opacity);
-  actor->GetProperty()->EdgeVisibilityOn();
-  actor->GetProperty()->SetEdgeColor(0.1, 0.1, 0.12);
   return actor;
 }
 
@@ -416,8 +377,9 @@ void VtkView::showDocument(const MeshDocument& doc,
   if (m_pickMode)
     setPickMode(false);
   m_renderer->RemoveAllViewProps();
-  m_stageActors.clear();
-  m_stageCellFaces.clear();
+  auto previousActors = std::move(m_stageActors);
+  auto previousFaces = std::move(m_stageCellFaces);
+  auto previousGeometry = std::move(m_renderedGeometry);
   m_stagePoly.clear();
   m_featureEdgeActors.clear();
   m_stageFeaturePoly.clear();
@@ -441,7 +403,7 @@ void VtkView::showDocument(const MeshDocument& doc,
     const bool isWrap = doc.node(i).label.startsWith(QStringLiteral("Shrinkwrap"));
     const bool hasFeatureEdges = !doc.node(i).featureEdges.empty();
     const double* c = isWrap ? nullptr : palette[color++ % 6];
-    std::vector<std::size_t> cellFaces;
+
     // The wrap is always translucent cyan so the baseline shows through.
     // Other stages default to opaque when active, faint otherwise; an
     // opacity pinned in the inspector overrides the default. Feature-edge
@@ -451,12 +413,21 @@ void VtkView::showDocument(const MeshDocument& doc,
         isWrap ? 0.3 : (pinned >= 0.0 ? pinned : (active ? 1.0 : 0.35));
     if (hasFeatureEdges && pinned < 0.0)
       op = 0.22;
-    auto actor = isWrap ? meshActor(doc.node(i).mesh, 0.35, 0.9, 0.95, op, cellFaces)
-                        : meshActor(doc.node(i).mesh, c[0], c[1], c[2],
-                                    op, cellFaces);
+    const auto& geometry = doc.node(i).geometry;
+    auto actor = previousActors.value(i);
+    if (actor && previousGeometry.value(i).lock() == geometry) {
+      m_stageCellFaces[i] = std::move(previousFaces[i]);
+    } else {
+      actor = polyActor(stagePolyData(*geometry, m_stageCellFaces[i]));
+      actor->GetProperty()->EdgeVisibilityOn();
+      actor->GetProperty()->SetEdgeColor(0.1, 0.1, 0.12);
+    }
+    if (isWrap) actor->GetProperty()->SetColor(0.35, 0.9, 0.95);
+    else actor->GetProperty()->SetColor(c[0], c[1], c[2]);
+    actor->GetProperty()->SetOpacity(op);
     m_renderer->AddActor(actor);
     m_stageActors[i] = actor;
-    m_stageCellFaces[i] = std::move(cellFaces);
+    m_renderedGeometry[i] = geometry;
     // Keep the render geometry so the selection highlight can re-extract
     // its cells after a rebuild (cell order matches m_stageCellFaces).
     if (auto* pdMapper = vtkPolyDataMapper::SafeDownCast(actor->GetMapper()))
@@ -483,10 +454,27 @@ void VtkView::showDocument(const MeshDocument& doc,
     // LeakProbe outlines glow green: these loops are the patch candidates.
     // Everywhere else holes stay red (damage to inspect, not to patch).
     const bool isProbe = showsProbeOverlays(node.label);
-    if (isProbe)
-      addHoleLoopActors(node.mesh, 0.15, 0.9, 0.3);
+    if (const auto* surface = node.geometry->surface()) {
+      if (!surface->boundary.empty()) {
+        auto lines = vtkSmartPointer<vtkCellArray>::New();
+        lines->AllocateEstimate(surface->boundary.size(), 2);
+        for (const auto& edge : surface->boundary) {
+          const vtkIdType ids[] = {edge[0], edge[1]};
+          lines->InsertNextCell(2, ids);
+        }
+        auto poly = vtkSmartPointer<vtkPolyData>::New();
+        poly->SetPoints(m_stagePoly[activeStage]->GetPoints());
+        poly->SetLines(lines);
+        auto outline = polyActor(poly);
+        outline->GetProperty()->SetColor(isProbe ? 0.15 : 1., isProbe ? 0.9 : 0.15, 0.15);
+        outline->PickableOff();
+        m_renderer->AddActor(outline);
+        m_overlayActors.push_back(outline);
+      }
+    } else if (isProbe)
+      addHoleLoopActors(node.geometry->mesh(), 0.15, 0.9, 0.3);
     else
-      addHoleLoopActors(node.mesh, 1.0, 0.15, 0.15);
+      addHoleLoopActors(node.geometry->mesh(), 1.0, 0.15, 0.15);
     // Probe spheres belong to the LeakProbe filter: they render only
     // while that stage is the activated one. (Probe points still carry
     // forward in the data for re-probing; they just don't draw on other
@@ -553,6 +541,7 @@ void VtkView::clear() {
   if (m_selectMode)
     setSelectMode(false);
   m_renderer->RemoveAllViewProps();
+  m_renderedGeometry.clear();
   m_stageActors.clear();
   m_stageCellFaces.clear();
   m_stagePoly.clear();
@@ -779,7 +768,7 @@ void VtkView::pickSingleCell(const QPoint& pos) {
   const vtkIdType cell = picker->GetCellId();
   if (cell < 0)
     return;
-  const auto& faces = m_stageCellFaces.value(m_selectStage);
+  const auto& faces = m_stageCellFaces.constFind(m_selectStage).value();
   if (cell < static_cast<vtkIdType>(faces.size()))
     emit facePicked(static_cast<int>(faces[static_cast<std::size_t>(cell)]));
 }
@@ -901,7 +890,7 @@ void VtkView::pickRect(const QPoint& a, const QPoint& b) {
     return;
   QSet<int> faces;
   QSet<int> edges;
-  const auto& cellFaces = m_stageCellFaces.value(m_selectStage);
+  const auto& cellFaces = m_stageCellFaces.constFind(m_selectStage).value();
   const auto edgeActorIt = m_featureEdgeActors.find(m_selectStage);
   const auto featurePolyIt = m_stageFeaturePoly.find(m_selectStage);
   for (unsigned int i = 0; i < sel->GetNumberOfNodes(); ++i) {

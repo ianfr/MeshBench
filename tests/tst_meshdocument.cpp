@@ -31,10 +31,30 @@ private slots:
     QCOMPARE(doc.activeIndex(), 1);
     QCOMPARE(doc.node(0).label, QStringLiteral("Box(1,1,1)"));
     QCOMPARE(doc.node(1).label, QStringLiteral("Sphere(1)"));
-    QCOMPARE(computeStats(doc.node(0).mesh).faces,
+    QCOMPARE(computeStats(doc.node(0).geometry->mesh()).faces,
              static_cast<std::size_t>(12));
-    QCOMPARE(computeStats(doc.node(1).mesh).faces,
+    QCOMPARE(computeStats(doc.node(1).geometry->mesh()).faces,
              static_cast<std::size_t>(12));
+  }
+
+  void replacingGeometryInvalidatesMeasurements() {
+    MeshDocument doc;
+    doc.setSource(testutil::makeClosedCube(), "cube");
+    const auto previous = doc.node(0).geometry;
+    QCOMPARE(previous->stats().faces, 12u);
+    doc.setProbes({{0.5, 0.5, 0.5, true}});
+    QCOMPARE(doc.node(0).geometry.get(), previous.get());
+    QVERIFY(previous->hasMeasurements());
+
+    Mesh triangle;
+    const auto a = triangle.add_vertex(makePoint(0, 0, 0));
+    const auto b = triangle.add_vertex(makePoint(1, 0, 0));
+    const auto c = triangle.add_vertex(makePoint(0, 1, 0));
+    triangle.add_face(a, b, c);
+    QVERIFY(doc.replaceMesh(0, std::move(triangle)));
+    QVERIFY(doc.node(0).geometry != previous);
+    QCOMPARE(doc.node(0).geometry->stats().faces, 1u);
+    QCOMPARE(doc.node(0).geometry->stats().boundaryEdges, 3u);
   }
 
   void independentMeshDoesNotCarryProbesForward() {

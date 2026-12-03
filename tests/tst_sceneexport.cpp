@@ -5,6 +5,8 @@
 // in-memory vtkImageData on a headless machine.
 
 #include "SceneExport.h"
+#include "StagePolyData.h"
+#include "VtkView.h"
 
 #include <QtTest>
 
@@ -25,6 +27,63 @@ using namespace meshbench;
 class TstSceneExport : public QObject {
   Q_OBJECT
 private slots:
+  void stlPickingSurvivesTopologyPreparation() {
+    QTemporaryDir dir;
+    QFile f(dir.filePath("open.stl"));
+    QVERIFY(f.open(QIODevice::WriteOnly));
+    f.write("solid facet vertex 0 0 0 vertex 1 0 0 vertex 0 1 0 endfacet "
+            "facet vertex 0 0 0 vertex 1 0 0 vertex 0 0 1 endfacet endsolid");
+    f.close();
+    QString error;
+    StlSurface surface;
+    QVERIFY2(readStlSurface(f.fileName(), surface, error), qPrintable(error));
+    StageGeometry stage(std::move(surface));
+    std::vector<size_t> ids;
+    auto data = stagePolyData(stage, ids);
+    QCOMPARE(data->GetNumberOfCells(), 2);
+    QCOMPARE(ids.size(), 2u);
+    QVERIFY(stage.repairs().isEmpty());
+    const auto& mesh = stage.mesh();
+    QVERIFY(!stage.repairs().isEmpty());
+    for (vtkIdType cell = 0; cell < data->GetNumberOfCells(); ++cell) {
+      auto face = Mesh::Face_index(ids[cell]);
+      auto* triangle = data->GetCell(cell);
+      for (int k = 0; k < 3; ++k) {
+        const auto* p = data->GetPoint(triangle->GetPointId(k));
+        bool found = false;
+        for (auto v : CGAL::vertices_around_face(mesh.halfedge(face), mesh))
+          found |= mesh.point(v) == makePoint(p[0],p[1],p[2]);
+        QVERIFY(found);
+      }
+    }
+  }
+
+  void pickImportedFaceInViewport() {
+    if (QGuiApplication::platformName() == "offscreen")
+      QSKIP("Run on Xvfb or a desktop to exercise QOpenGLWidget.");
+    QTemporaryDir dir;
+    QFile f(dir.filePath("pick.stl"));
+    QVERIFY(f.open(QIODevice::WriteOnly));
+    f.write("solid facet vertex -1 -1 0 vertex 1 -1 0 vertex 0 2 0 endfacet endsolid");
+    f.close();
+    StlSurface surface;
+    QString error;
+    QVERIFY2(readStlSurface(f.fileName(), surface, error), qPrintable(error));
+    MeshDocument doc;
+    doc.setSource(std::make_shared<StageGeometry>(std::move(surface)), "pick");
+    VtkView view;
+    view.resize(480, 360);
+    view.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&view));
+    view.showDocument(doc, {0}, 0);
+    view.showDocument(doc, {0}, 0); // exercise the cached actor and pick table
+    view.setSelectMode(true, 0);
+    QSignalSpy picked(&view, &VtkView::facePicked);
+    QTest::mouseClick(&view, Qt::LeftButton, {}, view.rect().center());
+    QCOMPARE(picked.size(), 1);
+    QCOMPARE(picked.first().first().toInt(), 0);
+  }
+
   void nullImageFailsCleanly() {
     QByteArray png("stale");
     QString error;
@@ -115,5 +174,5 @@ private slots:
   }
 };
 
-QTEST_GUILESS_MAIN(TstSceneExport)
+QTEST_MAIN(TstSceneExport)
 #include "tst_sceneexport.moc"

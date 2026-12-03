@@ -11,7 +11,9 @@
 // leak report produced at that stage so results stay attached to history.
 // Removing a node also removes its downstream operation chain.
 
-#include "MeshTypes.h"
+#include "StlImport.h"
+#include <memory>
+#include <optional>
 
 #include <QDateTime>
 #include <QMap>
@@ -53,11 +55,33 @@ struct LeakReport {
   bool hasStoredGrid() const { return gridRes >= 4 && cellSize > 0.0; }
 };
 
+class StageGeometry {
+public:
+  explicit StageGeometry(Mesh&& mesh) : m_mesh(std::move(mesh)) {}
+  explicit StageGeometry(StlSurface&& surface) : m_surface(std::move(surface)) {}
+  const Mesh& mesh() const;
+  const MeshStats& stats() const;
+  bool hasEditableMesh() const { return m_mesh.has_value(); }
+  bool hasMeasurements() const { return m_stats.has_value(); }
+  void storeMeasurements(MeshStats stats) const { m_stats = stats; }
+  const MeshStats& counts() const { return m_surface ? m_surface->counts : stats(); }
+  const StlSurface* surface() const { return m_surface ? &*m_surface : nullptr; }
+  const QStringList& repairs() const { return m_repairs; }
+
+private:
+  std::optional<StlSurface> m_surface;
+  mutable std::optional<Mesh> m_mesh;
+  mutable std::optional<MeshStats> m_stats;
+  mutable QStringList m_repairs;
+};
+
+using GeometryPtr = std::shared_ptr<const StageGeometry>;
+
 struct PipelineNode {
   QString label;        // e.g. "AlphaWrap", "Source"
   QString details;      // parameter summary
   QDateTime timestamp;
-  Mesh mesh;
+  GeometryPtr geometry;
   QVector<ProbePoint> probes;
   LeakReport leaks;
   FeatureEdges featureEdges; // populated by the FeatureEdges filter
@@ -77,7 +101,7 @@ public:
 
   const PipelineNode& node(int i) const { return m_nodes.at(i); }
   PipelineNode& node(int i) { return m_nodes[i]; }
-  const Mesh& activeMesh() const { return m_nodes.at(m_active).mesh; }
+  const Mesh& activeMesh() const { return m_nodes.at(m_active).geometry->mesh(); }
 
   // Replace everything with a freshly loaded source mesh.
   void setSource(Mesh&& mesh, const QString& label,
@@ -92,6 +116,9 @@ public:
   // and without carrying probes forward. Returns the new active index.
   int appendSource(const QString& label, Mesh&& mesh,
                    FeatureEdges featureEdges = {});
+
+  void setSource(GeometryPtr geometry, const QString& label, FeatureEdges featureEdges = {});
+  int appendSource(const QString& label, GeometryPtr geometry, FeatureEdges featureEdges = {});
 
   void setActive(int i);
   // Replace the mesh stored at node i in place (used to refresh a

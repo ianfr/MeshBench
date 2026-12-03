@@ -17,6 +17,10 @@
 #include <QDir>
 #include <QDoubleSpinBox>
 #include <QFileDialog>
+#include <QFutureWatcher>
+#include <QProgressDialog>
+#include <QScopedValueRollback>
+#include <QtConcurrentRun>
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QHBoxLayout>
@@ -559,7 +563,7 @@ void MainWindow::showOperationsSearch() {
 }
 
 bool MainWindow::requireMesh() const {
-  if (!m_doc.hasMesh() || m_doc.activeMesh().num_vertices() == 0) {
+  if (!m_doc.hasMesh() || m_doc.node(m_doc.activeIndex()).geometry->counts().vertices == 0) {
     QMessageBox::information(const_cast<MainWindow*>(this),
                              QStringLiteral("MeshBench"),
                              QStringLiteral("Open or activate a stage with a "
@@ -569,7 +573,7 @@ bool MainWindow::requireMesh() const {
   return true;
 }
 
-bool MainWindow::ensureActiveMesh(QString& error) const {
+bool MainWindow::ensureActiveMesh(QString& error) {
   error.clear();
   if (!m_doc.hasMesh() || m_doc.nodeCount() == 0) {
     error = QStringLiteral("No mesh loaded. Use file_open_mesh or "
@@ -580,12 +584,33 @@ bool MainWindow::ensureActiveMesh(QString& error) const {
     error = QStringLiteral("The active stage index is out of range.");
     return false;
   }
-  if (m_doc.activeMesh().num_vertices() == 0) {
+  if (m_doc.node(m_doc.activeIndex()).geometry->counts().vertices == 0) {
     error = QStringLiteral("The active stage has no surface mesh. Activate a "
                            "mesh stage first.");
     return false;
   }
-  return true;
+  return prepareStage(m_doc.activeIndex(), error);
+}
+
+bool MainWindow::prepareStage(int index, QString& error) {
+  if (index < 0 || index >= m_doc.nodeCount()) {
+    error = QStringLiteral("Invalid mesh stage.");
+    return false;
+  }
+  const auto& geometry = m_doc.node(index).geometry;
+  if (geometry->hasEditableMesh()) return true;
+  try {
+    geometry->mesh();
+  } catch (const std::exception& e) {
+    error = QStringLiteral("Could not prepare stage %1 for editing: %2")
+                .arg(index).arg(QString::fromUtf8(e.what()));
+    return false;
+  }
+  if (!geometry->repairs().isEmpty()) {
+    log(QStringLiteral("Stage %1: %2").arg(index).arg(geometry->repairs().join(" ")));
+    if (index == m_doc.activeIndex()) updateStagePanel();
+  }
+  return geometry->hasEditableMesh();
 }
 
 QSet<int> MainWindow::selectedStageIndices() const {
@@ -634,36 +659,7 @@ void MainWindow::openMesh() {
 }
 
 bool MainWindow::loadMeshFile(const QString& path, QString& error) {
-  error.clear();
-  if (path.isEmpty()) {
-    error = QStringLiteral("No mesh path given.");
-    return false;
-  }
-  Mesh mesh;
-  if (!loadMesh(path, mesh, error))
-    return false;
-  const MeshStats s = computeStats(mesh);
-  // Loading a new document invalidates any pending viewport selection.
-  cancelSelectionSession();
-  m_stageSelection.clear();
-  m_tree->clearSelection();
-  m_doc.setSource(std::move(mesh), QFileInfo(path).fileName());
-  m_visible.clear();
-  m_visible.insert(0);
-  probesToTable({});
-  log(QStringLiteral("Opened %1: %2 verts, %3 faces, %4 boundary edges.")
-          .arg(path)
-          .arg(s.vertices)
-          .arg(s.faces)
-          .arg(s.boundaryEdges));
-  if (!s.closed)
-    log(QStringLiteral("Note: mesh is not watertight; use Detect leaks / Patch holes."));
-  // Exit check: the document must hold the newly loaded source stage.
-  if (!m_doc.hasMesh() || m_doc.nodeCount() != 1) {
-    error = QStringLiteral("Failed to install the loaded mesh.");
-    return false;
-  }
-  return true;
+  return readSources({path}, true, error);
 }
 
 void MainWindow::importMeshes() {
@@ -677,41 +673,94 @@ void MainWindow::importMeshes() {
     QMessageBox::warning(this, QStringLiteral("MeshBench"), error);
 }
 
-bool MainWindow::importMeshFiles(const QStringList& paths, QString& error) {
+bool MainWindow::importMeshFiles(const QStringList& paths, QString& error, QStringList* warnings) {
+  return readSources(paths, false, error, warnings);
+}
+
+bool MainWindow::readSources(const QStringList& paths, bool replace, QString& error, QStringList* warnings) {
   error.clear();
-  if (paths.isEmpty()) {
-    error = QStringLiteral("No mesh paths given.");
+  if (warnings) warnings->clear();
+  if (m_importing || paths.isEmpty() || (replace && paths.size() != 1)) {
+    error = QStringLiteral("Invalid or overlapping mesh import.");
     return false;
   }
-  int loaded = 0;
+  QScopedValueRollback busy(m_importing, true);
+  QProgressDialog progress(this);
+  progress.setCancelButton(nullptr);
+  progress.setRange(0, 0);
+  progress.setWindowModality(Qt::ApplicationModal);
+  progress.setWindowFlag(Qt::WindowCloseButtonHint, false);
   QStringList failures;
-  for (const QString& path : paths) {
-    Mesh mesh;
-    QString loadError;
-    if (!loadMesh(path, mesh, loadError)) {
-      failures.append(QStringLiteral("%1: %2").arg(path, loadError));
+  int loaded = 0;
+  for (const auto& path : paths) {
+    GeometryPtr geometry;
+    QString failure;
+    progress.setLabelText(QStringLiteral("Reading %1").arg(QFileInfo(path).fileName()));
+    progress.show();
+    QEventLoop loop;
+    QFutureWatcher<void> watcher;
+    connect(&watcher, &QFutureWatcher<void>::finished, &loop, &QEventLoop::quit);
+    watcher.setFuture(QtConcurrent::run([&] {
+      try {
+        if (QFileInfo(path).suffix().compare(QStringLiteral("stl"), Qt::CaseInsensitive) == 0) {
+          StlSurface surface;
+          if (readStlSurface(path, surface, failure))
+            geometry = std::make_shared<StageGeometry>(std::move(surface));
+        } else {
+          Mesh mesh;
+          if (loadMesh(path, mesh, failure))
+            geometry = std::make_shared<StageGeometry>(std::move(mesh));
+        }
+      } catch (const std::exception& e) {
+        failure = QString::fromUtf8(e.what());
+      }
+    }));
+    loop.exec(QEventLoop::ExcludeUserInputEvents);
+    if (!geometry) {
+      failures << QStringLiteral("%1: %2").arg(path, failure);
       continue;
     }
-    const MeshStats s = computeStats(mesh);
-    m_doc.appendSource(QFileInfo(path).fileName(), std::move(mesh));
-    m_visible.insert(m_doc.activeIndex());
-    refreshView();
+    {
+      const QSignalBlocker notifications(&m_doc);
+      if (replace) {
+        cancelSelectionSession();
+        m_stageSelection.clear();
+        m_tree->clearSelection();
+        m_doc.setSource(geometry, QFileInfo(path).fileName());
+        m_visible.clear();
+        probesToTable({});
+      } else {
+        m_doc.appendSource(QFileInfo(path).fileName(), geometry);
+      }
+      m_visible.insert(m_doc.activeIndex());
+    }
+    const auto& counts = geometry->counts();
+    log(QStringLiteral("%1: %2 verts, %3 faces, %4 boundary edges.")
+        .arg(path).arg(counts.vertices).arg(counts.faces).arg(counts.boundaryEdges));
+    if (const auto* surface = geometry->surface()) {
+      const QString detail = surface->warnings.join(QStringLiteral(" "));
+      if (!detail.isEmpty()) {
+        log(detail);
+        if (warnings) warnings->append(QStringLiteral("%1: %2").arg(path, detail));
+        m_doc.node(m_doc.activeIndex()).details = detail;
+      }
+    }
+    if (!counts.closed)
+      log(QStringLiteral("Mesh has open or conflicting edges. Use Detect leaks / Patch holes to inspect."));
     ++loaded;
-    log(QStringLiteral("Imported %1: %2 verts, %3 faces, %4 boundary edges.")
-            .arg(path)
-            .arg(s.vertices)
-            .arg(s.faces)
-            .arg(s.boundaryEdges));
-    if (!s.closed)
-      log(QStringLiteral("Note: mesh is not watertight; use Detect leaks / Patch holes."));
   }
-  if (loaded == 0) {
-    error = failures.isEmpty() ? QStringLiteral("No meshes imported.")
-                               : failures.join(QStringLiteral("\n"));
+  if (!loaded) {
+    error = failures.join(QStringLiteral("\n"));
     return false;
   }
-  if (!failures.isEmpty())
-    log(QStringLiteral("Import warnings: %1").arg(failures.join(QStringLiteral("; "))));
+  if (!failures.isEmpty()) log(failures.join(QStringLiteral("\n")));
+  if (warnings) warnings->append(failures);
+  progress.hide();
+  refreshAll();
+  if (!m_doc.hasMesh() || !m_visible.contains(m_doc.activeIndex())) {
+    error = QStringLiteral("The imported stage could not be displayed.");
+    return false;
+  }
   return true;
 }
 
@@ -737,9 +786,10 @@ bool MainWindow::importFeatureEdgesFile(const QString& path, QString& error) {
     return false;
   const int edgeCount = static_cast<int>(edges.edges.size());
   const QString fileName = QFileInfo(path).fileName();
-  if (m_doc.hasMesh() && m_doc.activeMesh().num_vertices() > 0) {
+  if (m_doc.hasMesh() && m_doc.node(m_doc.activeIndex()).geometry->counts().vertices > 0) {
     // Overlay imported edges on the active surface.
     const int source = m_doc.activeIndex();
+    if (!prepareStage(source, error)) return false;
     Mesh base = m_doc.activeMesh();
     m_doc.appendOperation(
         QStringLiteral("FeatureEdges"),
@@ -803,7 +853,7 @@ void MainWindow::runCombineSelected() {
 bool MainWindow::applyCombine(const QList<int>& stages, bool unionMode,
                               QString& error) {
   error.clear();
-  if (!ensureActiveMesh(error) && stages.isEmpty())
+  if (stages.isEmpty() && !ensureActiveMesh(error))
     return false;
   QList<int> idx;
   for (int i : stages) {
@@ -816,19 +866,21 @@ bool MainWindow::applyCombine(const QList<int>& stages, bool unionMode,
     return false;
   }
 
+  for (int i : idx)
+    if (!prepareStage(i, error)) return false;
   Mesh out;
   QString details;
   if (!unionMode) {
     std::vector<const Mesh*> inputs;
     for (int i : idx)
-      inputs.push_back(&m_doc.node(i).mesh);
+      inputs.push_back(&m_doc.node(i).geometry->mesh());
     out = mergeMeshes(inputs);
     details = QStringLiteral("%1 stages appended").arg(idx.size());
   } else {
-    out = m_doc.node(idx.front()).mesh;
+    out = m_doc.node(idx.front()).geometry->mesh();
     for (int k = 1; k < idx.size(); ++k) {
       Mesh next;
-      if (!booleanOp(out, m_doc.node(idx[k]).mesh, BooleanOp::Union, next,
+      if (!booleanOp(out, m_doc.node(idx[k]).geometry->mesh(), BooleanOp::Union, next,
                      error)) {
         error = QStringLiteral("Union failed at stage %1: %2")
                     .arg(idx[k])
@@ -1297,7 +1349,7 @@ bool MainWindow::applyAlphaWrap(double alphaDenominator,
   if (!ensureActiveMesh(error))
     return false;
   // Docs-page style relative parameters: scale by the active mesh bbox.
-  const MeshStats inStats = computeStats(m_doc.activeMesh());
+  const MeshStats inStats = m_doc.node(m_doc.activeIndex()).geometry->stats();
   const double dx = inStats.bboxMax[0] - inStats.bboxMin[0];
   const double dy = inStats.bboxMax[1] - inStats.bboxMin[1];
   const double dz = inStats.bboxMax[2] - inStats.bboxMin[2];
@@ -1329,7 +1381,7 @@ bool MainWindow::applyAlphaWrap(double alphaDenominator,
 void MainWindow::runIsotropicRemesh() {
   if (!requireMesh())
     return;
-  const MeshStats inStats = computeStats(m_doc.activeMesh());
+  const MeshStats inStats = m_doc.node(m_doc.activeIndex()).geometry->stats();
   const double dx = inStats.bboxMax[0] - inStats.bboxMin[0];
   const double dy = inStats.bboxMax[1] - inStats.bboxMin[1];
   const double dz = inStats.bboxMax[2] - inStats.bboxMin[2];
@@ -1355,7 +1407,7 @@ bool MainWindow::applyIsotropicRemesh(double targetEdgeLength, int iterations,
   error.clear();
   if (!ensureActiveMesh(error))
     return false;
-  const MeshStats inStats = computeStats(m_doc.activeMesh());
+  const MeshStats inStats = m_doc.node(m_doc.activeIndex()).geometry->stats();
   Mesh out;
   if (!isotropicRemesh(m_doc.activeMesh(), targetEdgeLength, iterations,
                        featureAngleDeg, out, error))
@@ -1471,7 +1523,7 @@ void MainWindow::runSnapToFeatureEdges() {
   combo->setCurrentIndex(preferred);
   form->addRow(QStringLiteral("Feature edge set"), combo);
 
-  const MeshStats stats = computeStats(m_doc.activeMesh());
+  const MeshStats stats = m_doc.node(m_doc.activeIndex()).geometry->stats();
   const double dx = stats.bboxMax[0] - stats.bboxMin[0];
   const double dy = stats.bboxMax[1] - stats.bboxMin[1];
   const double dz = stats.bboxMax[2] - stats.bboxMin[2];
@@ -1633,7 +1685,7 @@ bool MainWindow::applyAutoClean(const AutoCleanParams& params,
 void MainWindow::runClip() {
   if (!requireMesh())
     return;
-  const MeshStats s = computeStats(m_doc.activeMesh());
+  const MeshStats s = m_doc.node(m_doc.activeIndex()).geometry->stats();
   const double cx = (s.bboxMin[0] + s.bboxMax[0]) / 2;
   const double cy = (s.bboxMin[1] + s.bboxMax[1]) / 2;
   const double cz = (s.bboxMin[2] + s.bboxMax[2]) / 2;
@@ -1685,7 +1737,7 @@ void MainWindow::runDetectLeaks() {
                    {{"Voxels per axis", ProbeParams{}.gridRes}}, d, iv))
     return;
   QString error;
-  if (!probeMeshAndAppend(m_doc.activeMesh(), QStringLiteral("LeakProbe"),
+  if (!ensureActiveMesh(error) || !probeMeshAndAppend(m_doc.activeMesh(), QStringLiteral("LeakProbe"),
                           iv["Voxels per axis"], error))
     QMessageBox::warning(this, QStringLiteral("MeshBench"), error);
 }
@@ -2172,7 +2224,7 @@ bool MainWindow::applyShrinkwrap(const ShrinkParams& params, QString& error) {
                      "Apply.")
           .arg(m_wrapStage)
           .arg(m_wrapSource)
-          .arg(computeStats(m_doc.node(m_wrapStage).mesh).faces));
+          .arg(m_doc.node(m_wrapStage).geometry->counts().faces));
   return true;
 }
 
@@ -2189,9 +2241,9 @@ void MainWindow::rerunShrinkwrap() {
   // Always restart from a fresh enclosing sphere so weight edits reshape
   // the result instead of accumulating onto the old one.
   Mesh sphere =
-      makeEnclosingSphere(m_doc.node(m_wrapSource).mesh, m_shrinkParams.subdivisions);
+      makeEnclosingSphere(m_doc.node(m_wrapSource).geometry->mesh(), m_shrinkParams.subdivisions);
   QString error;
-  if (!snapShrinkwrap(m_doc.node(m_wrapSource).mesh, weights, sphere,
+  if (!snapShrinkwrap(m_doc.node(m_wrapSource).geometry->mesh(), weights, sphere,
                       m_shrinkParams, error)) {
     QMessageBox::warning(this, QStringLiteral("MeshBench"), error);
     return;
@@ -2239,7 +2291,7 @@ void MainWindow::toggleSelectMode(bool on) {
     return;
   }
   const bool hasSurface =
-      m_doc.hasMesh() && m_doc.activeMesh().num_vertices() > 0;
+      m_doc.hasMesh() && m_doc.node(m_doc.activeIndex()).geometry->counts().vertices > 0;
   const bool hasEdges =
       m_doc.hasMesh() && m_doc.activeIndex() >= 0 &&
       !m_doc.node(m_doc.activeIndex()).featureEdges.empty();
@@ -2300,6 +2352,16 @@ void MainWindow::onFeatureEdgesSelected(const QSet<int>& edges) {
   updateSelectPanel();
 }
 
+bool MainWindow::selectionMesh(Mesh& out) {
+  QString error;
+  if (!prepareStage(m_selectionStage, error)) {
+    QMessageBox::warning(this, QStringLiteral("MeshBench"), error);
+    return false;
+  }
+  out = extractSubmesh(m_doc.node(m_selectionStage).geometry->mesh(), m_selection);
+  return true;
+}
+
 void MainWindow::runExtractSelection() {
   if (m_selection.isEmpty() || m_selectionStage < 0 ||
       m_selectionStage >= m_doc.nodeCount()) {
@@ -2308,7 +2370,8 @@ void MainWindow::runExtractSelection() {
                                             "the viewport, then click/drag)."));
     return;
   }
-  Mesh sub = extractSubmesh(m_doc.node(m_selectionStage).mesh, m_selection);
+  Mesh sub;
+  if (!selectionMesh(sub)) return;
   const std::size_t faces = sub.num_faces();
   if (faces == 0) {
     QMessageBox::information(this, QStringLiteral("MeshBench"),
@@ -2341,7 +2404,8 @@ void MainWindow::runRemeshSelection() {
   if (!paramDialog(this, QStringLiteral("Gmsh remesh (selection)"),
                    {{"Target element size", 0.1}}, {}, d, iv))
     return;
-  Mesh sub = extractSubmesh(m_doc.node(m_selectionStage).mesh, m_selection);
+  Mesh sub;
+  if (!selectionMesh(sub)) return;
   QString error;
   Mesh out;
   if (!remeshMesh(sub, d["Target element size"], out, error)) {
@@ -2368,8 +2432,8 @@ void MainWindow::runDetectLeaksSelection() {
                                             "the viewport, then click/drag)."));
     return;
   }
-  const Mesh sub =
-      extractSubmesh(m_doc.node(m_selectionStage).mesh, m_selection);
+  Mesh sub;
+  if (!selectionMesh(sub)) return;
   if (sub.num_faces() == 0) {
     QMessageBox::information(this, QStringLiteral("MeshBench"),
                              QStringLiteral("Selection holds no faces."));
@@ -2440,14 +2504,19 @@ bool MainWindow::commitSelectionDeletions() {
   // Never mutate the active node: copy its data and append the deletions as
   // a new pipeline stage.
   const PipelineNode& src = m_doc.node(source);
-  Mesh mesh = src.mesh;
+  QString error;
+  if (!prepareStage(source, error)) {
+    log(error);
+    clearSession();
+    return false;
+  }
+  Mesh mesh = src.geometry->mesh();
   FeatureEdges edges = src.featureEdges;
   int removedFaces = 0;
   int removedEdges = 0;
-  QString error;
   if (!m_selection.isEmpty()) {
     Mesh withoutFaces;
-    if (!removeMeshFaces(src.mesh, m_selection, withoutFaces, removedFaces,
+    if (!removeMeshFaces(src.geometry->mesh(), m_selection, withoutFaces, removedFaces,
                          error)) {
       log(QStringLiteral("Delete selection failed: %1").arg(error));
       clearSession();
@@ -2654,7 +2723,7 @@ bool MainWindow::fillDefaultProbes(QString& error) {
   error.clear();
   if (!ensureActiveMesh(error))
     return false;
-  const MeshStats s = computeStats(m_doc.activeMesh());
+  const MeshStats s = m_doc.node(m_doc.activeIndex()).geometry->stats();
   const double cx = (s.bboxMin[0] + s.bboxMax[0]) / 2;
   const double cy = (s.bboxMin[1] + s.bboxMax[1]) / 2;
   const double cz = (s.bboxMin[2] + s.bboxMax[2]) / 2;
@@ -2803,7 +2872,7 @@ void MainWindow::rebuildTree() {
     item->setCheckState(2, m_stageSelection.contains(i) ? Qt::Checked
                                                        : Qt::Unchecked);
     item->setToolTip(2, QStringLiteral("Include this stage in Combine"));
-    const MeshStats s = computeStats(node.mesh);
+    const MeshStats s = node.geometry->counts();
     if (!node.featureEdges.empty()) {
       item->setText(1,
                     QStringLiteral("%1 edges").arg(node.featureEdges.edges.size()));
@@ -2844,7 +2913,21 @@ void MainWindow::updateStagePanel() {
   m_opacitySpin->setValue(node.opacity >= 0.0 ? node.opacity : 1.0);
   m_opacitySpin->setEnabled(true);
   m_opacitySpin->blockSignals(false);
-  const MeshStats s = computeStats(node.mesh);
+  const auto geometry = node.geometry;
+  const bool pending = geometry->surface() && !geometry->hasMeasurements();
+  if (pending && !m_measuring.contains(geometry.get())) {
+    m_measuring.insert(geometry.get());
+    auto* watcher = new QFutureWatcher<MeshStats>(this);
+    connect(watcher, &QFutureWatcher<MeshStats>::finished, this, [this, geometry, watcher] {
+      geometry->storeMeasurements(watcher->result());
+      watcher->deleteLater();
+      m_measuring.remove(geometry.get());
+      if (m_doc.hasMesh() && m_doc.node(m_doc.activeIndex()).geometry == geometry)
+        updateStagePanel();
+    });
+    watcher->setFuture(QtConcurrent::run([geometry] { return geometry->surface()->measurements(); }));
+  }
+  const MeshStats s = pending ? geometry->counts() : geometry->stats();
   m_stageInfo->setText(
       QStringLiteral("Stage %1: %2\n%3\n verts=%4 faces=%5 bnd=%6 closed=%7\n"
                      "area=%8 vol=%9\nbbox [%10,%11,%12] - [%13,%14,%15]")
@@ -2855,14 +2938,16 @@ void MainWindow::updateStagePanel() {
           .arg(s.faces)
           .arg(s.boundaryEdges)
           .arg(s.closed ? QStringLiteral("yes") : QStringLiteral("no"))
-          .arg(s.area)
-          .arg(s.volume)
+          .arg(pending ? QStringLiteral("…") : QString::number(s.area))
+          .arg(pending ? QStringLiteral("…") : QString::number(s.volume))
           .arg(s.bboxMin[0])
           .arg(s.bboxMin[1])
           .arg(s.bboxMin[2])
           .arg(s.bboxMax[0])
           .arg(s.bboxMax[1])
           .arg(s.bboxMax[2]));
+  if (!geometry->repairs().isEmpty())
+    m_stageInfo->setText(m_stageInfo->text() + "\n" + geometry->repairs().join(" "));
   if (!node.featureEdges.empty()) {
     m_stageInfo->setText(
         m_stageInfo->text() +

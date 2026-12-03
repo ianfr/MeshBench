@@ -114,9 +114,7 @@ private:
   QMap<int, vtkSmartPointer<vtkActor>> m_featureEdgeActors;
   std::vector<vtkSmartPointer<vtkActor>> m_overlayActors;
 
-  vtkSmartPointer<vtkActor> meshActor(const Mesh& mesh, double r, double g,
-                                      double b, double opacity,
-                                      std::vector<std::size_t>& cellFaces);
+  QMap<int, std::weak_ptr<const StageGeometry>> m_renderedGeometry;
   vtkSmartPointer<vtkActor> featureEdgeActor(const FeatureEdges& edges);
 protected:
   void showEvent(QShowEvent* e) override;
